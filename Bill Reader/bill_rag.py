@@ -19,14 +19,13 @@ from agno.vectordb.search import SearchType
 # -------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 
-BILL_MARKDOWN = BASE_DIR / "normalized_bill.md"
+BILL_MARKDOWN = BASE_DIR / "data" / "raw" / "ke_bill.md"
 KNOWLEDGE_BASE = BASE_DIR / "ke_bill_knowledge_base.md"
 
 LANCEDB_URI = str(BASE_DIR / "data" / "lancedb")
 CONTENTS_DB_FILE = str(BASE_DIR / "knowledge_contents.db")
 
-load_dotenv(BASE_DIR.parent / ".env")
-
+load_dotenv()
 
 # -------------------------------------------------------------------
 # Knowledge base + embeddings
@@ -63,12 +62,13 @@ def embed_documents(force: bool = False) -> None:
     )
 
     knowledge.insert(
-        name="K-Electric normalized bill",
+        name="K-Electric bill",
         path=str(BILL_MARKDOWN),
         description="Exact values extracted from the user's K-Electric bill.",
         metadata={
             "document_type": "bill",
             "language": "english",
+            "source_file": BILL_MARKDOWN.name,
         },
         reader=reader,
         upsert=force,
@@ -90,30 +90,6 @@ def embed_documents(force: bool = False) -> None:
 
 
 # -------------------------------------------------------------------
-# Search function
-# -------------------------------------------------------------------
-# def search(query: str, max_results: int = 4) -> list[dict]:
-#     results = knowledge.search(
-#         query=query,
-#         max_results=max_results,
-#     )
-
-#     retrieved = []
-
-#     for document in results:
-#         item = document.to_dict()
-#         content = item.get("content")
-
-#         # Bohat lamba context model ko na bhejo
-#         if isinstance(content, str):
-#             item["content"] = content[:1800]
-
-#         retrieved.append(item)
-
-#     return retrieved
-
-
-# -------------------------------------------------------------------
 # LLM agent
 # Note: knowledge=knowledge aur knowledge_retriever yahan required nahi,
 # kyunke hum answer_question() mein khud search kar rahe hain.
@@ -129,13 +105,13 @@ agent = Agent(
     # Model ko optional search tool na do; retrieval already automatic hai
     search_knowledge=False,
     instructions=[
-        "Answer in English unless the user asks the question in Roman.",
-        "Use only the provided bill knowledge context.",
-        "For user-specific answers, use exact values from the normalized bill.",
+        "Answer in English unless the user asks the question in Roman Urdu.",
+        "Use only the provided bill and K-Electric knowledge-base context.",
+        "For user-specific answers, use exact values from the provided K-Electric bill.",
         "For general explanations, use the K-Electric knowledge-base text.",
         "Never invent an amount, date, meter value, reading, rate, or status.",
         (
-            "If the provided bill context does not contain the answer, clearly say "
+            "If the provided context does not contain the answer, clearly say "
             "that the value or explanation is not available in the bill data."
         ),
         "For printed bill amounts, report the amount exactly as printed.",

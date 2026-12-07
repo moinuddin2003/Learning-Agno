@@ -1,43 +1,42 @@
-# extract_bill_docling.py
+# extract_bill.py
 from pathlib import Path
+from agno.agent import Agent
+from agno.tools.docling import DoclingTools
+from agno.models.groq import Groq
+from dotenv import load_dotenv
+import os
 
-from agno.knowledge.reader.docling_reader import DoclingReader
 
-pdf_path = "ke_bill.pdf"
+load_dotenv()
 
-reader = DoclingReader(
-    output_format="markdown",
+pdf_path = Path("ke_bill.pdf")
+bill_id = pdf_path.stem
+
+ocr_agent = Agent(
+    model=Groq(
+        id="openai/gpt-oss-120b",
+        api_key=os.getenv("GROQ_API_KEY"),
+    ),
+    tools=[
+        DoclingTools(
+            pdf_enable_ocr=True,
+            pdf_ocr_engine="easyocr",
+            pdf_ocr_lang=["en"],
+            pdf_force_full_page_ocr=True,
+            pdf_enable_table_structure=True,
+            pdf_enable_picture_description=False,
+            pdf_document_timeout=120.0,
+        )
+    ],
+    description=(
+        "Convert the supplied K-Electric PDF bill to Markdown. "
+        "Preserve headings, table rows, amounts, dates, and identifiers."
+    ),
 )
 
-documents = reader.read(pdf_path)
+result = ocr_agent.run(f"Convert to Markdown: {pdf_path}")
+raw_markdown = str(result.content)
 
-all_pages = []
-
-for page_no, document in enumerate(documents, start=1):
-    content = document.content
-
-    # Image placeholders ko remove kar do.
-    # Humein RAG ke liye bill ka text aur tables chahiye.
-    content = content.replace("<!-- image -->", "")
-
-    page_content = f"""
-<!-- SOURCE_PAGE: {page_no} -->
-
-{content}
-""".strip()
-
-    all_pages.append(page_content)
-
-    print(f"\n{'=' * 60}")
-    print(f"PAGE / DOCUMENT: {page_no}")
-    print(f"{'=' * 60}\n")
-    print(page_content)
-
-# Ye file next normalization step mein use hogi
-output_path = Path("ke_bill_docling.md")
-output_path.write_text(
-    "\n\n---\n\n".join(all_pages),
-    encoding="utf-8",
-)
-
-print(f"\nSaved clean Docling extraction to: {output_path}")
+raw_output = Path("data/raw")
+raw_output.mkdir(parents=True, exist_ok=True)
+(raw_output / f"{bill_id}.md").write_text(raw_markdown, encoding="utf-8")
