@@ -1,8 +1,8 @@
-from pathlib import Path
 import os
+import re
+from pathlib import Path
 
 from dotenv import load_dotenv
-
 from agno.agent import Agent
 from agno.db.sqlite import SqliteDb
 from agno.knowledge.chunking.recursive import RecursiveChunking
@@ -13,42 +13,18 @@ from agno.models.groq import Groq
 from agno.vectordb.lancedb import LanceDb
 from agno.vectordb.search import SearchType
 
-
-# -------------------------------------------------------------------
-# Paths
-# -------------------------------------------------------------------
-BASE_DIR = Path(__file__).resolve().parent
-
-bill_text = (BASE_DIR / "data" / "raw" / "ke_bill.md").read_text(encoding="utf-8")
-# guide_text = (BASE_DIR / "ke_bill_knowledge_base.md").read_text(encoding="utf-8")
-
-KNOWLEDGE_BASE = BASE_DIR / "ke_bill_knowledge_base.md"
-
-LANCEDB_URI = str(BASE_DIR / "data" / "lancedb")
-CONTENTS_DB_FILE = str(BASE_DIR / "knowledge_contents.db")
-
 load_dotenv()
 
-# -------------------------------------------------------------------
-# Knowledge base + embeddings
-# -------------------------------------------------------------------
-knowledge = Knowledge(
-    max_results=5,
-    vector_db=LanceDb(
-        table_name="ke_bill",
-        uri=LANCEDB_URI,
-        search_type=SearchType.hybrid,
-        embedder=OllamaEmbedder(
-            id="nomic-embed-text",
-            dimensions=768,
-        ),
-    ),
-    contents_db=SqliteDb(db_file=CONTENTS_DB_FILE),
-)
-instructions = [
+BASE_DIR = Path(__file__).resolve().parent
+BILL_FILE = BASE_DIR / "data" / "raw" / "ke_bill.md"
+KNOWLEDGE_BASE = BASE_DIR / "ke_bill_knowledge_base.md"
+
+INSTRUCTIONS = [
     # --- Sources ---
     "The customer's bill is in the user message between '=== CUSTOMER BILL ===' and '=== END OF BILL ==='. It is the only source for customer-specific values.",
     "Use the knowledge base only for definitions and general explanations. Search it before explaining a term (FCA, MUCT, LPS, etc.). Never use a value from the knowledge base as a bill value.",
+    # --- Language ---
+    "Reply in the language of the question: English for English, Roman Urdu for Roman Urdu. Keep labels and numbers exactly as printed.",
     # --- Finding values ---
     "Find each value by its exact printed label and report it under that label. Never use a value from a nearby or different label.",
     "Account No., Consumer No., Contract No., Invoice No., and Meter No. are separate fields. Tariff and Customer Type are separate fields. Totals and subtotals are separate from the rows above them.",
@@ -68,76 +44,71 @@ instructions = [
 ]
 
 
-def embed_documents(force: bool = False) -> None:
+def clean_text(text: str) -> str:
+    text = text.replace("<!-- image -->", "")
+    # alag tarah ke hyphen/dash ko normal "-" banao
+    text = text.replace("\u2011", "-").replace("\u2013", "-").replace("\u2212", "-")
+    # 2 415 / 2 036.66 / 20 300 ko 2,415 / 2,036.66 / 20,300 banao
+    return re.sub(
+        r"(?<![\d.,])(\d{1,3})[ \u00a0\u202f\u2009](?=\d{3}(?!\d))",
+        r"\1,",
+        text,
+    )
+
+
+def load_bill_text() -> str:
+    if not BILL_FILE.exists():
+        raise FileNotFoundError(f"{BILL_FILE} not Found. First extract bill pdf.")
+    return clean_text(BILL_FILE.read_text(encoding="utf-8"))
+
+
+def build_agent(reindex: bool = False) -> Agent:
     if not KNOWLEDGE_BASE.exists():
         raise FileNotFoundError(str(KNOWLEDGE_BASE))
 
-    reader = TextReader(
-        name="K-Electric Guide Reader",
-        chunking_strategy=RecursiveChunking(chunk_size=1000, overlap=100),
+    knowledge = Knowledge(
+        max_results=5,
+        vector_db=LanceDb(
+            table_name="ke_bill",
+            uri=str(BASE_DIR / "data" / "lancedb"),
+            search_type=SearchType.hybrid,
+            embedder=OllamaEmbedder(id="nomic-embed-text", dimensions=768),
+        ),
+        contents_db=SqliteDb(db_file=str(BASE_DIR / "knowledge_contents.db")),
     )
+
     knowledge.insert(
         name="K-Electric bill knowledge base",
         path=str(KNOWLEDGE_BASE),
-        reader=reader,
-        upsert=force,
-        skip_if_exists=not force,
+        reader=TextReader(
+            name="K-Electric Guide Reader",
+            chunking_strategy=RecursiveChunking(chunk_size=1000, overlap=100),
+        ),
+        upsert=reindex,
+        skip_if_exists=not reindex,
+    )
+
+    return Agent(
+        model=Groq(
+            id="openai/gpt-oss-120b",
+            api_key=os.getenv("GROQ_API_KEY"),
+            temperature=0,
+        ),
+        knowledge=knowledge,
+        search_knowledge=True,
+        instructions=INSTRUCTIONS,
+        markdown=True,
     )
 
 
-agent = Agent(
-    model=Groq(
-        id="openai/gpt-oss-20b", api_key=os.getenv("GROQ_API_KEY"), temperature=0
-    ),
-    knowledge=knowledge,
-    # add_knowledge_to_context=True,
-    search_knowledge=True,
-    instructions=instructions,
-    markdown=True,
-    debug_mode=False,
-)
-
-
-# -------------------------------------------------------------------
-# Retrieve relevant guide context, then answer# -------------------------------------------------------------------
-def answer_question(question: str) -> str:
-    prompt = (
+def build_prompt(bill_text: str, question: str) -> str:
+    return (
         "=== CUSTOMER BILL ===\n"
         f"{bill_text}\n"
         "=== END OF BILL ===\n\n"
         f"Question: {question}"
     )
-    agent.print_response(prompt, markdown=True)
 
 
-# -------------------------------------------------------------------
-# App
-# -------------------------------------------------------------------
-def main() -> None:
-    embed_documents()
-
-    print("\nIndexed and ready.")
-    print("\nK-Electric Bill Bot")
-    print("Ask your question in English or Roman Urdu.")
-    print("To exit, type: quit, exit, or bye\n")
-
-    while True:
-        try:
-            question = input("Question: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\nBye.")
-            break
-
-        if not question:
-            continue
-
-        if question.lower() in {"quit", "exit", "bye"}:
-            print("Bye.")
-            break
-
-        answer_question(question)
-        print()
-
-
-if __name__ == "__main__":
-    main()
+def ask(agent: Agent, bill_text: str, question: str) -> str:
+    return str(agent.run(build_prompt(bill_text, question)).content)
