@@ -19,7 +19,9 @@ from agno.vectordb.search import SearchType
 # -------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 
-BILL_MARKDOWN = BASE_DIR / "data" / "raw" / "ke_bill.md"
+bill_text = (BASE_DIR / "data" / "raw" / "ke_bill.md").read_text(encoding="utf-8")
+# guide_text = (BASE_DIR / "ke_bill_knowledge_base.md").read_text(encoding="utf-8")
+
 KNOWLEDGE_BASE = BASE_DIR / "ke_bill_knowledge_base.md"
 
 LANCEDB_URI = str(BASE_DIR / "data" / "lancedb")
@@ -31,7 +33,7 @@ load_dotenv()
 # Knowledge base + embeddings
 # -------------------------------------------------------------------
 knowledge = Knowledge(
-    max_results=10,
+    max_results=5,
     vector_db=LanceDb(
         table_name="ke_bill",
         uri=LANCEDB_URI,
@@ -43,92 +45,69 @@ knowledge = Knowledge(
     ),
     contents_db=SqliteDb(db_file=CONTENTS_DB_FILE),
 )
+instructions = [
+    # --- Sources ---
+    "The customer's bill is in the user message between '=== CUSTOMER BILL ===' and '=== END OF BILL ==='. It is the only source for customer-specific values.",
+    "Use the knowledge base only for definitions and general explanations. Search it before explaining a term (FCA, MUCT, LPS, etc.). Never use a value from the knowledge base as a bill value.",
+    # --- Finding values ---
+    "Find each value by its exact printed label and report it under that label. Never use a value from a nearby or different label.",
+    "Account No., Consumer No., Contract No., Invoice No., and Meter No. are separate fields. Tariff and Customer Type are separate fields. Totals and subtotals are separate from the rows above them.",
+    "Understand short forms in questions: 'no', 'num', '#' mean number; 'a/c' means account; 'Sanc Load' means Sanctioned Load; 'Conn Load' means Connected Load. A trailing 'no' in a field name is not the English word 'no'.",
+    "If the question could mean two different fields, answer for both with their labels.",
+    "If a requested label is not in the bill, or its value is 'Not Available', say exactly: 'The data is not provided in the current bill.' Do not answer with another field's value.",
+    # --- Numbers ---
+    "Report amounts, dates, rates, and readings exactly as printed. Never round, estimate, or correct them.",
+    "'Current Bill Amount' and 'Amount Payable within Due Date' are different fields. Give the one that was asked for.",
+    "Calculate only when the user explicitly asks, using only printed values, and explain step by step.",
+    # --- Payment status and deadlines ---
+    "Say the bill is already paid only if the bill shows a paid status, a PAID text, or a payment record. Then give the printed amount and date. If none is shown, say the payment status is not available; do not say it is unpaid.",
+    "For deadline questions, answer in this order: due date and amount within due date, then the 5% LPS period and amount, then the 10% LPS date and amount, only if printed.",
+    "If an issue cannot be resolved from the bill data, advise the user to contact KE at 118.",
+    # --- Style ---
+    "Answer only what was asked. Do not give a full bill summary unless requested. Keep short answers short, with no introduction.",
+]
 
 
 def embed_documents(force: bool = False) -> None:
-    required_files = [BILL_MARKDOWN, KNOWLEDGE_BASE]
+    if not KNOWLEDGE_BASE.exists():
+        raise FileNotFoundError(str(KNOWLEDGE_BASE))
 
-    missing = [str(path) for path in required_files if not path.exists()]
-    if missing:
-        raise FileNotFoundError("Missing required files:\n" + "\n".join(missing))
-
-    # Har markdown file ko meaningful chunks mein split karega
     reader = TextReader(
-        name="K-Electric Markdown Reader",
-        chunking_strategy=RecursiveChunking(
-            chunk_size=300,
-            overlap=50,
-        ),
+        name="K-Electric Guide Reader",
+        chunking_strategy=RecursiveChunking(chunk_size=1000, overlap=100),
     )
-
-    knowledge.insert(
-        name="K-Electric bill",
-        path=str(BILL_MARKDOWN),
-        description="Exact values extracted from the user's K-Electric bill.",
-        metadata={
-            "document_type": "bill",
-            "language": "english",
-            "source_file": BILL_MARKDOWN.name,
-        },
-        reader=reader,
-        upsert=force,
-        skip_if_exists=not force,
-    )
-
     knowledge.insert(
         name="K-Electric bill knowledge base",
         path=str(KNOWLEDGE_BASE),
-        description="Definitions and rules for K-Electric residential bills.",
-        metadata={
-            "document_type": "knowledge_base",
-            "language": "english",
-        },
         reader=reader,
         upsert=force,
         skip_if_exists=not force,
     )
 
 
-# -------------------------------------------------------------------
-# LLM agent
-# Note: knowledge=knowledge aur knowledge_retriever yahan required nahi,
-# kyunke hum answer_question() mein khud search kar rahe hain.
-# -------------------------------------------------------------------
 agent = Agent(
     model=Groq(
-        id="openai/gpt-oss-120b",
-        api_key=os.getenv("GROQ_API_KEY"),
+        id="openai/gpt-oss-20b", api_key=os.getenv("GROQ_API_KEY"), temperature=0
     ),
     knowledge=knowledge,
-    # Har user question par relevant bill/guide chunks context mein add honge
-    add_knowledge_to_context=True,
-    # Model ko optional search tool na do; retrieval already automatic hai
-    search_knowledge=False,
-    instructions=[
-        "Answer in English unless the user asks the question in Roman Urdu.",
-        "Use only the provided bill and K-Electric knowledge-base context.",
-        "For user-specific answers, use exact values from the provided K-Electric bill.",
-        "For general explanations, use the K-Electric knowledge-base text.",
-        "Never invent an amount, date, meter value, reading, rate, or status.",
-        (
-            "If the provided context does not contain the answer, clearly say "
-            "that the value or explanation is not available in the bill data."
-        ),
-        "For printed bill amounts, report the amount exactly as printed.",
-        "Answer only what the user asks; do not provide a full bill summary unless requested.",
-        "Keep short answers concise.",
-        "When a calculation is requested, explain it step by step.",
-    ],
+    # add_knowledge_to_context=True,
+    search_knowledge=True,
+    instructions=instructions,
     markdown=True,
+    debug_mode=False,
 )
 
 
 # -------------------------------------------------------------------
-# Always search first, then answer
-# -------------------------------------------------------------------
+# Retrieve relevant guide context, then answer# -------------------------------------------------------------------
 def answer_question(question: str) -> str:
-    response = agent.run(question)
-    return str(response.content)
+    prompt = (
+        "=== CUSTOMER BILL ===\n"
+        f"{bill_text}\n"
+        "=== END OF BILL ===\n\n"
+        f"Question: {question}"
+    )
+    agent.print_response(prompt, markdown=True)
 
 
 # -------------------------------------------------------------------
@@ -139,12 +118,12 @@ def main() -> None:
 
     print("\nIndexed and ready.")
     print("\nK-Electric Bill Bot")
-    print("Roman ya English mein sawal poochein.")
-    print("Exit ke liye: quit, exit, ya bye\n")
+    print("Ask your question in English or Roman Urdu.")
+    print("To exit, type: quit, exit, or bye\n")
 
     while True:
         try:
-            question = input("Sawal: ").strip()
+            question = input("Question: ").strip()
         except (EOFError, KeyboardInterrupt):
             print("\nBye.")
             break
@@ -156,7 +135,8 @@ def main() -> None:
             print("Bye.")
             break
 
-        print("\n" + answer_question(question) + "\n")
+        answer_question(question)
+        print()
 
 
 if __name__ == "__main__":
